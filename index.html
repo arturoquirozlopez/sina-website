@@ -2360,10 +2360,16 @@ height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
 
     // CTA WhatsApp
     const cta = document.getElementById('cmCta');
-    let text = 'Hola SINA, quiero cotizar el color ' + entry.name + (entry.code ? ' (' + entry.code + ')' : '') + '.';
-    if (typeof window.sinaTagMessage === 'function') text = window.sinaTagMessage(text);
-    const msg = encodeURIComponent(text);
-    cta.onclick = () => window.open('https://wa.me/' + WA_NUMBER + '?text=' + msg, '_blank');
+    const baseText = 'Hola SINA, quiero cotizar el color ' + entry.name + (entry.code ? ' (' + entry.code + ')' : '') + '.';
+    cta.onclick = () => {
+      let text = baseText;
+      if (typeof window.sinaTagMessage === 'function') text = window.sinaTagMessage(text);
+      // Mismo request_id que el whatsapp_click de este clic (lo creó el listener de captura).
+      if (typeof window.sinaWithClickRef === 'function' && typeof window.sinaWaClickId === 'function') {
+        text = window.sinaWithClickRef(text, window.sinaWaClickId(cta.getAttribute('data-sina-cta') || 'color_modal_whatsapp'));
+      }
+      window.open('https://wa.me/' + WA_NUMBER + '?text=' + encodeURIComponent(text), '_blank');
+    };
 
     // Similares
     const simWrap = document.getElementById('cmSimilar');
@@ -2750,34 +2756,58 @@ height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
      sina-track.js YA postea whatsapp_click al server. Nosotros SOLO
      agregamos el push a dataLayer con cta_source estable.
      ──────────────────────────────────────────────────────────────── */
-  function tagWaHref(a){
+  /* Referencia POR CLIC en el mensaje: "Ref: SINA-WQ-YYYYMMDD-XXXXXX".
+     Es el mismo request_id del evento whatsapp_click de ese clic (slot.id),
+     así el ERP lo puede vincular exacto. Se agrega al final, después de la
+     "Ref cotización: SN-…" de sesión (que se mantiene por compatibilidad).
+     Si el mensaje ya traía una Ref de un clic anterior, se reemplaza. */
+  var CLICK_REF_RE = /\n*Ref: SINA-WQ-\d{8}-[23456789ABCDEFGHJKLMNPQRSTVWXYZ]{6}\s*$/;
+  function withClickRef(text, clickId){
+    var t = String(text || '').replace(CLICK_REF_RE, '');
+    if (!clickId) return t;
+    return t + (t ? '\n' : '') + 'Ref: ' + clickId;
+  }
+  window.sinaWithClickRef = withClickRef;
+
+  function tagWaHref(a, clickId){
     try {
       var href = a.getAttribute('href') || '';
       if (!/wa\.me\/|api\.whatsapp\.com/i.test(href)) return;
       var url = new URL(href, location.href);
       var textKey = url.searchParams.has('message') ? 'message' : 'text';
-      var base = url.searchParams.get(textKey) || 'Hola, quiero más info.';
-      var tagged = window.sinaTagMessage(base);
-      if (tagged === base) return;
+      var base = (url.searchParams.get(textKey) || 'Hola, quiero más info.').replace(CLICK_REF_RE, '');
+      var tagged = withClickRef(window.sinaTagMessage(base), clickId);
+      if (tagged === (url.searchParams.get(textKey) || '')) return;
       url.searchParams.set(textKey, tagged);
       a.setAttribute('href', url.toString());
     } catch(e){}
   }
   function patchAllWaLinks(){
-    document.querySelectorAll('a[href*="wa.me/"], a[href*="api.whatsapp.com"]').forEach(tagWaHref);
+    document.querySelectorAll('a[href*="wa.me/"], a[href*="api.whatsapp.com"]').forEach(function(a){ tagWaHref(a); });
   }
+  /* Copia en memoria del último slot por CTA: si sessionStorage falla
+     (modo privado), el mensaje igual lleva el mismo id que el evento. */
+  var memSlots = {};
   function clickSlot(cta){
     var key = 'sina_wa_click_' + cta;
-    try {
-      var last = JSON.parse(sessionStorage.getItem(key) || 'null');
-      if (last && last.rid && (Date.now() - last.ts) < IDEMPOTENCY_WINDOW_MS) {
-        return { id: last.rid, fresh: false };
-      }
-    } catch(e){}
+    var last = memSlots[key] || null;
+    try { last = JSON.parse(sessionStorage.getItem(key) || 'null') || last; } catch(e){}
+    if (last && last.rid && (Date.now() - last.ts) < IDEMPOTENCY_WINDOW_MS) {
+      return { id: last.rid, fresh: false };
+    }
     var id = newRequestId();
-    try { sessionStorage.setItem(key, JSON.stringify({ rid: id, ts: Date.now() })); } catch(e){}
+    memSlots[key] = { rid: id, ts: Date.now() };
+    try { sessionStorage.setItem(key, JSON.stringify(memSlots[key])); } catch(e){}
     return { id: id, fresh: true };
   }
+  /* Id del clic en curso para un CTA (lo usa el botón del modal de color, que
+     arma el mensaje en su onclick, después de este listener). */
+  window.sinaWaClickId = function(cta){
+    var key = 'sina_wa_click_' + cta;
+    var last = memSlots[key] || null;
+    try { last = JSON.parse(sessionStorage.getItem(key) || 'null') || last; } catch(e){}
+    return (last && last.rid && (Date.now() - last.ts) < IDEMPOTENCY_WINDOW_MS) ? last.rid : null;
+  };
 
   document.addEventListener('click', function(ev){
     var el = ev.target && ev.target.closest
@@ -2792,9 +2822,11 @@ height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
     var href = el.getAttribute('href') || '';
     var isWa = /wa\.me\/|api\.whatsapp\.com/i.test(href) || /whatsapp/i.test(ctaSource);
     if (!isWa) return;
-    if (el.tagName === 'A') tagWaHref(el);
 
     var slot = clickSlot(ctaSource);
+    /* El href se re-etiqueta en cada clic con el id de ESTE clic, antes de
+       que el navegador abra wa.me (listener en fase captura). */
+    if (el.tagName === 'A') tagWaHref(el, slot.id);
     window.dataLayer.push({
       event: 'click_whatsapp',
       cta_source: ctaSource,
